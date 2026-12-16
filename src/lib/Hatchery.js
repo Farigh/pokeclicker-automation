@@ -19,7 +19,9 @@ class AutomationHatchery
                           PrioritizedType: "Hatchery-PrioritizedType",
                           PrioritizedRegion: "Hatchery-PrioritizedRegion",
                           PrioritizedCategory: "Hatchery-PrioritizedCategory",
-                          RegionalDebuffRegion: "Hatchery-RegionalDebuffRegion"
+                          RegionalDebuffRegion: "Hatchery-RegionalDebuffRegion",
+                          ApplyVitamins: "Hatchery-ApplyVitamins",
+                          KeepVitaminsOnHatcheryCycle: "Hatchery-KeepVitaminsOnHatcheryCycle"
                       };
 
     /**
@@ -62,6 +64,10 @@ class AutomationHatchery
 
             // Set default category priority to Any
             Automation.Utils.LocalStorage.setDefaultValue(this.Settings.PrioritizedCategory, -1);
+
+            // Disable vitamin automation by default
+            Automation.Utils.LocalStorage.setDefaultValue(this.Settings.ApplyVitamins, false);
+            Automation.Utils.LocalStorage.setDefaultValue(this.Settings.KeepVitaminsOnHatcheryCycle, false);
 
             this.__internal__buildRegionDataList();
             this.__internal__buildSeviiIslandPokemonLists();
@@ -113,6 +119,7 @@ class AutomationHatchery
             // Unregister the loop
             clearInterval(this.__internal__autoHatcheryLoop);
             this.__internal__autoHatcheryLoop = null;
+            this.__internal__vitaminRequirements = null;
         }
     }
 
@@ -127,6 +134,18 @@ class AutomationHatchery
     static __internal__lockedRegions = [];
 
     static __internal__seviiIslandPokemonIds = [];
+
+    // Vitamin internals
+    static __internal__vitaminTypes =
+        [
+            { name: "Protein", key: "protein" },
+            { name: "Calcium", key: "calcium" },
+            { name: "Carbos", key: "carbos" }
+        ];
+    static __internal__nextVitaminWarning = 0;
+    static __internal__vitaminRequirements = null;
+    static __internal__vitaminRegion = null;
+    static __internal__vitaminOptions = new Map();
 
     // Sorting internals
     static __internal__customRegion =
@@ -188,9 +207,51 @@ class AutomationHatchery
         Automation.Menu.addLabeledAdvancedSettingsToggleButton(
             "Hatch Eggs that can breed an uncaught pokémon", this.Settings.UseEggs, eggTooltip, hatcherySettingPanel);
 
+        this.__internal__buildVitaminSettings(hatcherySettingPanel);
         this.__internal__buildSortingAdvancedSettingCategory(hatcherySettingPanel);
 
         this.__internal__disablePokerusSpreadingIfNotUnlocked();
+    }
+
+    /**
+     * @brief Builds the vitamin settings
+     *
+     * @param {Element} parentDiv: The panel containing the settings
+     */
+    static __internal__buildVitaminSettings(parentDiv)
+    {
+        const categoryContainer = Automation.Menu.createSettingCategory("Vitamins settings");
+        parentDiv.appendChild(categoryContainer);
+
+        const applyVitaminsTooltip = "Apply the best available vitamins when a pokémon enters the hatchery"
+                                   + Automation.Menu.TooltipSeparator
+                                   + "Recover the vitamins after hatching";
+        const applyVitaminsButton = Automation.Menu.addLabeledAdvancedSettingsToggleButton(
+            "Apply vitamins to hatching pokémons", this.Settings.ApplyVitamins, applyVitaminsTooltip, categoryContainer);
+
+        const keepVitaminsTooltip = "Keep existing vitamins when a pokémon enters the hatchery"
+                                  + Automation.Menu.TooltipSeparator
+                                  + "Keep all vitamins after hatching";
+        Automation.Menu.addLabeledAdvancedSettingsToggleButton(
+            "Keep custom vitamins", this.Settings.KeepVitaminsOnHatcheryCycle, keepVitaminsTooltip, categoryContainer);
+
+        this.__internal__updateKeepVitaminsButton();
+        applyVitaminsButton.addEventListener("click", this.__internal__updateKeepVitaminsButton.bind(this), false);
+    }
+
+    /**
+     * @brief Enables the custom vitamin setting only when automatic distribution is enabled
+     */
+    static __internal__updateKeepVitaminsButton()
+    {
+        const disableReason = "This setting is not considered when the\n"
+                            + "'Apply vitamins to hatching pokémons' setting is disabled";
+        const disabled = (Automation.Utils.LocalStorage.getValue(this.Settings.ApplyVitamins) !== "true");
+        Automation.Menu.setButtonDisabledState(this.Settings.KeepVitaminsOnHatcheryCycle, disabled, disableReason);
+        if (disabled)
+        {
+            this.__internal__vitaminRequirements = null;
+        }
     }
 
     /**
@@ -825,10 +886,36 @@ class AutomationHatchery
      */
     static __internal__hatcheryLoop()
     {
+        const applyVitamins = (Automation.Utils.LocalStorage.getValue(this.Settings.ApplyVitamins) === "true")
+                           && !App.game.challenges.list.disableVitamins.active();
+        const keepCustomVitamins = (Automation.Utils.LocalStorage.getValue(this.Settings.KeepVitaminsOnHatcheryCycle) === "true");
+        const resetOnCycle = applyVitamins && !keepCustomVitamins;
+
+        // Detect a restock before new candidates can spend it.
+        if (!applyVitamins || this.__internal__hasRestockedVitamins())
+        {
+            this.__internal__vitaminRequirements = null;
+        }
+
+        const missedVitamins = [];
+
         // Attempt to hatch each egg. If the egg is at 100% it will succeed
         for (const index of [3, 2, 1, 0])
         {
+            // Keep the party pokémon before hatching clears the egg slot.
+            let hatchingPokemon = null;
+            if (resetOnCycle)
+            {
+                const currentEgg = App.game.breeding.eggList[index]();
+                hatchingPokemon = (!currentEgg.isNone() && currentEgg.canHatch()) ? currentEgg.partyPokemon() : null;
+            }
+
             App.game.breeding.hatchPokemonEgg(index);
+
+            if (hatchingPokemon)
+            {
+                this.__internal__resetPokemonVitamins(hatchingPokemon);
+            }
         }
 
         // Try to use eggs first, if enabled
@@ -848,10 +935,26 @@ class AutomationHatchery
             let i = 0;
             while ((i < pokemonToBreed.length) && App.game.breeding.hasFreeEggSlot())
             {
+                // Apply vitamins before entering the hatchery, if enabled
+                if (applyVitamins)
+                {
+                    const shortage = this.__internal__applyOptimalVitamins(pokemonToBreed[i], resetOnCycle);
+                    if (shortage)
+                    {
+                        missedVitamins.push(shortage);
+                    }
+                }
+
                 App.game.breeding.addPokemonToHatchery(pokemonToBreed[i]);
                 Automation.Notifications.sendNotif("Added " + pokemonToBreed[i].name + " to the Hatchery!", "Hatchery");
                 i++;
             }
+        }
+
+        // Account for refunds and all candidates sharing the same inventory.
+        if (missedVitamins.length || this.__internal__vitaminRequirements)
+        {
+            this.__internal__updateVitaminWarning(missedVitamins);
         }
     }
 
@@ -1441,5 +1544,374 @@ class AutomationHatchery
                                                                        || (p.name === 'Crystal Onix')
                                                                        || (p.name === 'Ash\'s Butterfree')
                                                                        || (p.name === 'Pink Butterfree')).map(p => p.id);
+    }
+
+    /**
+     * @returns True when the inventory covers all outstanding vitamin requirements
+     */
+    static __internal__hasRestockedVitamins()
+    {
+        const requirements = this.__internal__vitaminRequirements;
+        return (requirements !== null) && this.__internal__vitaminTypes.every(({ name, key }) => player.itemList[name]() >= requirements[key]);
+    }
+
+    /**
+     * @brief Resets all vitamins applied to the given @p pokemon
+     *
+     * @param pokemon: The pokémon to reset vitamins from
+     */
+    static __internal__resetPokemonVitamins(pokemon)
+    {
+        if (!pokemon || pokemon.breeding)
+        {
+            return;
+        }
+
+        for (const { name } of this.__internal__vitaminTypes)
+        {
+            const vitaminType = GameConstants.VitaminType[name];
+            if (pokemon.vitaminsUsed[vitaminType]() > 0)
+            {
+                pokemon.setVitaminAmount(vitaminType, 0);
+            }
+        }
+    }
+
+    /**
+     * @brief Applies the best distribution available for this pokémon
+     *
+     * @param pokemon: The pokémon about to enter the hatchery
+     * @param {boolean} replaceExisting: Whether an existing distribution may be replaced
+     *
+     * @returns The efficiency and remaining vitamin requirements on shortage
+     */
+    static __internal__applyOptimalVitamins(pokemon, replaceExisting = false)
+    {
+        if (!pokemon || pokemon.breeding)
+        {
+            return;
+        }
+
+        const vitamins = this.__internal__vitaminTypes;
+        const current = {};
+        for (const { name, key } of vitamins)
+        {
+            current[key] = pokemon.vitaminsUsed[GameConstants.VitaminType[name]]() || 0;
+        }
+
+        const hasVitamins = vitamins.some(({ key }) => current[key] > 0);
+        if (!replaceExisting && hasVitamins)
+        {
+            return;
+        }
+
+        // Include recoverable vitamins without resetting the pokémon first.
+        const optimal = this.__internal__getBestVitamins(pokemon);
+        const available = {};
+        for (const { name, key } of vitamins)
+        {
+            available[key] = player.itemList[name]() + current[key];
+        }
+
+        let best = optimal;
+        if (vitamins.some(({ key }) => available[key] < optimal[key]))
+        {
+            best = this.__internal__getBestVitamins(pokemon, available);
+        }
+
+        // Preserve the existing distribution when changing it would not improve efficiency.
+        if (hasVitamins)
+        {
+            const steps = this.__internal__getVitaminEggSteps(pokemon.eggCycles, current.protein + current.calcium, current.carbos);
+            current.eff = this.__internal__getVitaminEfficiency(pokemon.baseAttack, current.protein, current.calcium, steps);
+            if (current.eff >= best.eff)
+            {
+                best = current;
+            }
+        }
+
+        this.__internal__setVitaminDistribution(pokemon, current, best);
+        if (best.eff >= optimal.eff)
+        {
+            return;
+        }
+
+        // Record the entry conditions separately from the player's changing inventory.
+        const required = {};
+        const shortAtEntry = {};
+        for (const { key } of vitamins)
+        {
+            required[key] = Math.max(0, optimal[key] - best[key]);
+            shortAtEntry[key] = Math.max(0, optimal[key] - available[key]);
+        }
+
+        return { pokemon, best, optimal, required, shortAtEntry };
+    }
+
+    /**
+     * @brief Returns surplus vitamins before applying additional doses
+     *
+     * @param pokemon: The pokémon about to enter the hatchery
+     * @param current: The vitamin amounts already applied
+     * @param best: The target vitamin amounts
+     */
+    static __internal__setVitaminDistribution(pokemon, current, best)
+    {
+        for (const { name, key } of this.__internal__vitaminTypes)
+        {
+            if (current[key] > best[key])
+            {
+                pokemon.setVitaminAmount(GameConstants.VitaminType[name], best[key]);
+            }
+        }
+
+        for (const { name, key } of this.__internal__vitaminTypes)
+        {
+            if (current[key] < best[key])
+            {
+                pokemon.setVitaminAmount(GameConstants.VitaminType[name], best[key]);
+            }
+        }
+    }
+
+    /**
+     * @brief Tracks affected pokémon across loops and repeats the warning when the previous one expires
+     *
+     * @param missed: Shortages encountered while filling the hatchery this cycle
+     */
+    static __internal__updateVitaminWarning(missed)
+    {
+        const affected = this.__internal__vitaminRequirements?.affected || new Map();
+        for (const entry of missed)
+        {
+            affected.set(entry.pokemon.id, entry);
+        }
+
+        // Slots may have turned over several times since the last notification.
+        const requirements = { affected: new Map() };
+        for (const getEgg of App.game.breeding.eggList)
+        {
+            const egg = getEgg();
+            const pokemon = egg.isNone() ? null : egg.partyPokemon();
+            if (pokemon?.breeding && affected.has(pokemon.id))
+            {
+                requirements.affected.set(pokemon.id, affected.get(pokemon.id));
+            }
+        }
+
+        const missing = this.__internal__getMissingVitamins(requirements);
+        if (!missing)
+        {
+            this.__internal__vitaminRequirements = null;
+            return;
+        }
+
+        this.__internal__vitaminRequirements = requirements;
+        const now = Date.now();
+        if (now < this.__internal__nextVitaminWarning)
+        {
+            return;
+        }
+
+        const warning = this.__internal__formatVitaminWarning(requirements.affected, missing);
+        Automation.Notifications.sendWarningNotif(warning, "Hatchery", "Vitamins");
+        this.__internal__nextVitaminWarning = now + Automation.Notifications.WarningDuration;
+    }
+
+    /**
+     * @brief Counts shared stock once across the currently affected hatchery slots
+     *
+     * @param requirements: Stores the total doses required by the affected pokémon
+     *
+     * @returns The formatted shortage, or an empty string when stock is sufficient
+     */
+    static __internal__getMissingVitamins(requirements)
+    {
+        const missing = {};
+        for (const { name, key } of this.__internal__vitaminTypes)
+        {
+            requirements[key] = 0;
+            for (const entry of requirements.affected.values())
+            {
+                requirements[key] += entry.required[key];
+            }
+            missing[key] = requirements[key] - player.itemList[name]();
+        }
+
+        return this.__internal__formatVitaminAmounts(missing);
+    }
+
+    /**
+     * @brief Builds the vitamin shortage notification
+     *
+     * @param affected: The affected pokémon and their vitamin distributions
+     * @param missing: The current shortage after accounting for available stock
+     *
+     * @returns The warning message
+     */
+    static __internal__formatVitaminWarning(affected, missing)
+    {
+        const sections = ["Not enough vitamins in stock.\nBest available breeding efficiency"];
+
+        for (const { pokemon, best, optimal, shortAtEntry } of affected.values())
+        {
+            // Do not round a near-optimal distribution up to 100%.
+            const percent = 100 * best.eff / optimal.eff;
+            const percentage = (percent >= 99.95) ? ">99.9" : percent.toFixed(1);
+            const used = this.__internal__formatVitaminAmounts(best) || "no vitamins";
+            const shortage = this.__internal__formatVitaminAmounts(shortAtEntry);
+            sections.push(`${pokemon.name}: ${percentage}% of optimal.\n`
+                        + `Used: ${used}.\n`
+                        + `Missing: ${shortage}.`);
+        }
+
+        sections.push(`Total missing: ${missing}.`);
+        return sections.join("\n\n");
+    }
+
+    /**
+     * @param amounts: The amounts of each vitamin
+     *
+     * @returns A comma-separated list of positive amounts and vitamin names
+     */
+    static __internal__formatVitaminAmounts(amounts)
+    {
+        return this.__internal__vitaminTypes.filter(({ key }) => amounts[key] > 0)
+            .map(({ name, key }) => `${amounts[key]} ${name}`).join(", ");
+    }
+
+    /**
+     * @brief Computes the optimal vitamin split for breeding efficiency
+     *
+     * @param pokemon: The pokémon to breed
+     * @param available: Optional limits including vitamins already applied to the pokémon
+     *
+     * @returns The vitamin amounts and their breeding efficiency
+     */
+    static __internal__getBestVitamins(pokemon, available)
+    {
+        const maxProtein = available?.protein ?? Infinity;
+        const maxCalcium = (player.highestRegion() >= GameConstants.Region.hoenn) ? (available?.calcium ?? Infinity) : 0;
+        const maxCarbos = available?.carbos ?? Infinity;
+        const best = { protein: 0, calcium: 0, carbos: 0, eff: 0 };
+
+        for (const option of this.__internal__getVitaminOptions(pokemon.eggCycles))
+        {
+            const boosts = option.boosts;
+            if (boosts > maxProtein + maxCalcium)
+            {
+                break;
+            }
+
+            // Both add half a cycle. Use the higher attack gain first, then the other vitamin.
+            const calcium = (pokemon.baseAttack > 100) ? Math.min(boosts, maxCalcium) : Math.max(0, boosts - maxProtein);
+            const protein = boosts - calcium;
+            let { carbos, steps } = option;
+            if (carbos > maxCarbos)
+            {
+                // Only recalculate affected hatch times. Never mutate the shared cache.
+                ({ carbos, steps } = this.__internal__getCarbosOption(pokemon.eggCycles, boosts, maxCarbos));
+            }
+
+            const eff = this.__internal__getVitaminEfficiency(pokemon.baseAttack, protein, calcium, steps);
+            const fewerVitamins = (boosts + carbos < best.protein + best.calcium + best.carbos);
+            if ((eff > best.eff) || ((eff === best.eff) && fewerVitamins))
+            {
+                best.protein = protein;
+                best.calcium = calcium;
+                best.carbos = carbos;
+                best.eff = eff;
+            }
+        }
+
+        return best;
+    }
+
+    /**
+     * @brief Gets the cached hatch times for each number of Protein or Calcium doses
+     *
+     * @note Based on https://github.com/pokeclicker/pokeclicker-wiki/blob/main/scripts/pages/pokemon.js
+     *
+     * @param {number} eggCycles: The base egg cycles shared by these pokémons
+     *
+     * @returns The attack boosts, Carbos doses and hatch steps for each option
+     */
+    static __internal__getVitaminOptions(eggCycles)
+    {
+        const region = player.highestRegion();
+        if (region !== this.__internal__vitaminRegion)
+        {
+            this.__internal__vitaminOptions.clear();
+            this.__internal__vitaminRegion = region;
+        }
+
+        const cached = this.__internal__vitaminOptions.get(eggCycles);
+        if (cached)
+        {
+            return cached;
+        }
+
+        const options = [];
+        const limit = Math.min((region + 1) * 5, 40);
+        for (let boosts = 0; boosts <= limit; boosts++)
+        {
+            const maxCarbos = (region >= GameConstants.Region.unova) ? limit - boosts : 0;
+            options.push(this.__internal__getCarbosOption(eggCycles, boosts, maxCarbos));
+        }
+
+        this.__internal__vitaminOptions.set(eggCycles, options);
+        return options;
+    }
+
+    /**
+     * @brief Finds the fewest Carbos doses needed to reach the shortest available hatch time
+     *
+     * @param eggCycles: The base egg cycles
+     * @param boosts: The combined Protein and Calcium doses
+     * @param carbos: The maximum available Carbos doses
+     *
+     * @returns The vitamin counts and resulting hatch steps
+     */
+    static __internal__getCarbosOption(eggCycles, boosts, carbos)
+    {
+        const steps = this.__internal__getVitaminEggSteps(eggCycles, boosts, carbos);
+        if ((eggCycles + boosts / 2) * GameConstants.EGG_CYCLE_MULTIPLIER <= 300)
+        {
+            return { boosts, carbos: 0, steps };
+        }
+
+        // Rounding can make the last few Carbos redundant
+        while ((carbos > 0) && (this.__internal__getVitaminEggSteps(eggCycles, boosts, carbos - 1) === steps))
+        {
+            carbos--;
+        }
+        return { boosts, carbos, steps };
+    }
+
+    /**
+     * @param eggCycles: The base egg cycles
+     * @param boosts: The combined Protein and Calcium doses
+     * @param carbos: The number of Carbos doses
+     *
+     * @returns The hatch steps after applying vitamins
+     */
+    static __internal__getVitaminEggSteps(eggCycles, boosts, carbos)
+    {
+        const steps = (eggCycles + boosts / 2) * GameConstants.EGG_CYCLE_MULTIPLIER;
+        return (steps <= 300 || !carbos) ? steps : Math.round(300 * (steps / 300) ** (1 - carbos / 70));
+    }
+
+    /**
+     * @param baseAttack: The base attack of the pokémon
+     * @param protein: The number of Protein doses
+     * @param calcium: The number of Calcium doses
+     * @param steps: The hatch steps after applying vitamins
+     *
+     * @returns The breeding attack gain per egg cycle
+     */
+    static __internal__getVitaminEfficiency(baseAttack, protein, calcium, steps)
+    {
+        const bonus = baseAttack * (GameConstants.BREEDING_ATTACK_BONUS + calcium) / 100 + protein;
+        return bonus * GameConstants.EGG_CYCLE_MULTIPLIER / steps;
     }
 }
