@@ -214,6 +214,16 @@ class GameConstants
             Very: 2
         };
 
+    static VitaminType =
+        {
+            0: "Protein",
+            1: "Calcium",
+            2: "Carbos",
+            Protein: 0,
+            Calcium: 1,
+            Carbos: 2
+        };
+
     // RegionGym
     static KantoGyms =
         [
@@ -255,6 +265,7 @@ class GameConstants
     static EP_EV_RATIO = 1000;
 
     static BREEDING_ATTACK_BONUS = 25;
+    static EGG_CYCLE_MULTIPLIER = 40;
     static FLUTE_TYPE_ATTACK_MULTIPLIER = 1.005;
     static GEM_UPGRADE_STEP = 0.1;
     static GYM_GEMS = 5;

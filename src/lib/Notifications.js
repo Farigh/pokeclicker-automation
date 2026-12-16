@@ -3,6 +3,8 @@
  */
 class AutomationNotifications
 {
+    static WarningDuration = 10000;
+
     static Settings = {
                           FeatureEnabled: "Notifications-Enabled",
 
@@ -56,7 +58,7 @@ class AutomationNotifications
     static sendWarningNotif(message, module = null, subModule = null)
     {
         // Don't filter warnings, even if the notifications were disabled
-        this.__internal__sendNotification(message, module, subModule, NotificationConstants.NotificationOption.warning, 10000);
+        this.__internal__sendNotification(message, module, subModule, NotificationConstants.NotificationOption.warning, this.WarningDuration);
     }
 
     /*********************************************************************\
